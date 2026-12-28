@@ -1,5 +1,12 @@
 # Changelog
 
+## v8.0.10 — Hyper-V / MQ Compatibility Fix（2026-12-28）
+
+- 修复单活动 TX 被拒绝、MQ 预分配 Class 被误认成缺失子队列的问题。按 sysfs 活动索引、十六进制 parent/Class、叶子 handle 与 rtnetlink 容量共同校验。
+- 统一安装、快照、开机 apply、事务回滚、单网卡解除管理和整体恢复的 MQ 校验。保留全部原始 Class，旧版等量快照继续可读。身份或容量漂移、未知层级和外部 filter 仍拒绝写入。
+- `doctor` 和中文预检报告实测拓扑。新增模拟故障回归及多队列 veth/TAP 真实集成测试。没有新增用户参数、运行时依赖或服务。
+- [版本说明](docs/release-notes-v8.0.10.md) · [技术报告](docs/v8.0.10-hyperv-mq-compatibility-report.md) · [Hyper-V 验收](docs/v8.0.10-hyperv-acceptance.md)
+
 ## v8.0.9 — XanMod Dependency Bootstrap Hotfix（2026-11-13）
 
 - 在安全预检及基础 APT 检查后安装缺失依赖，再验证 curl/gpg；精简系统不再因缺少 gpg 提前拒绝 bootstrap。

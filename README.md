@@ -2,7 +2,7 @@
 
 BBRv3 Lite 是面向 Debian/Ubuntu VPS 的可测量 TCP 调优工具。它把原项目中可靠的 XanMod 安装、BBR/FQ、DNS/IPv6 管理、严格配置、持久化与回滚重新实现，并吸收 tcpfit 的机器画像、iperf3 测量、policer 拐点扫描、并发锁和最早基线保护。
 
-当前正式版本：[v8.0.9](https://github.com/ike-sh/bbrv3-lite/releases/tag/v8.0.9) — XanMod Dependency Bootstrap Hotfix。详见 [Release Notes](docs/release-notes-v8.0.9.md)。
+当前正式版本为 [v8.0.10 — Hyper-V / MQ Compatibility Fix](https://github.com/ike-sh/bbrv3-lite/releases/tag/v8.0.10)。[版本说明](docs/release-notes-v8.0.10.md) · [兼容性报告](docs/v8.0.10-hyperv-mq-compatibility-report.md) · [Hyper-V 迁移与验收](docs/v8.0.10-hyperv-acceptance.md)
 
 项目不追求“sysctl 越多越好”。默认配置保持克制。命令行 `measure` 只给出结果；交互式 `auto` 会在一次总确认后完成测量、决策、应用和复验，未发现可信拐点时保持纯 FQ。
 
@@ -329,7 +329,7 @@ sudo bbr nic verify --interface ens17
 sudo bbr nic apply
 ```
 
-`nic apply` 通过与 systemd 完全相同的唯一入口重新应用当前持久化状态，可用于人工复验；它不是另一套独立实现。每次 `manage` 或 `apply` 都会先审计所有可见网卡和所有项目形态的 HTB。发现没有策略归属的孤立 HTB、未知 qdisc、损坏/符号链接策略、接口消失或 MAC 身份变化时，会在任何运行时写入前停止。目标 root/class/leaf 树存在外部 tc filter 时同样拒绝接管；独立的 `clsact/ingress` 树会原样保留。MQ 基线只有在当前 TX queue 数与保存时完全一致时才允许恢复。修改过程中任意一张网卡失败，会恢复本轮涉及的全部网卡，而不是只恢复最后失败的一张。
+`nic apply` 通过与 systemd 完全相同的唯一入口重新应用当前持久化状态，可用于人工复验；它不是另一套独立实现。每次 `manage` 或 `apply` 都会先审计所有可见网卡和所有项目形态的 HTB。发现没有策略归属的孤立 HTB、未知 qdisc、损坏/符号链接策略、接口消失或 MAC 身份变化时，会在任何运行时写入前停止。目标 root/class/leaf 树存在外部 tc filter 时同样拒绝接管；独立的 `clsact/ingress` 树会原样保留。MQ 恢复前会核对当前活动 TX 索引、网卡身份、保存的 Class 集合与可验证的分配容量。修改过程中任意一张网卡失败，会恢复本轮涉及的全部网卡，而不是只恢复最后失败的一张。
 
 解除单张网卡管理：
 
@@ -339,6 +339,14 @@ sudo bbr nic unmanage --interface enp6s0
 
 这会恢复 `/var/lib/bbrv3-lite/interfaces/enp6s0/` 中不可覆盖的原始 qdisc；其他网卡策略、全局 BBR 和唯一的持久化服务继续工作。自动向导一次仍只测量并调优测速路径对应的一张接口，避免把一个出口的 policer 结果套到其他网卡；需要多出口时逐张执行 `auto`/`nic manage`。
 
+### MQ 网卡兼容性
+
+v8.0.10 支持单活动 TX 的 MQ 网卡。以 Hyper-V 为例，系统可以只有 `tx-0` 和 `parent :1` 一个可见叶子，同时显示从 `:1` 到 `:40` 的 64 个十六进制 Class。执行 `sudo bbr doctor` 可只读查看活动 TX、可见子队列、Class、非活动 Class 与分配容量。无需输入队列数或选择驱动模式。
+
+有额外 Class 时，`ip -d link show dev DEV` 必须提供唯一、匹配的 `numtxqueues`。校验器要求所有活动队列都有对应的受支持叶子，所有 Class 连续且唯一，非活动 Class 没有显式 leaf，整棵 root 树无外部 filter。驱动名、通道数和 refcnt 不参与放行。容量冲突、队列缺失、未知层级或采集期间身份变化都会阻止接管。
+
+首次基线原样保存 qdisc/class，另存 `mq-topology.tsv`。事务和独立网卡快照将证据记录为 `MQ_TOPOLOGY` 行。旧版完整等量快照继续可读。恢复会让内核重建 `0:`，只重放显式活动叶子，再检查原始参数、集合及全局默认值。手工切到 root FQ 的机器此时采集到的是 FQ，请先按[迁移方案](docs/v8.0.10-hyperv-acceptance.md)确认恢复起点。
+
 ## HTB/FQ 参数原则
 
 - HTB 只负责接口聚合出口上限。
@@ -346,7 +354,7 @@ sudo bbr nic unmanage --interface enp6s0
 - HTB `burst` 根据 `rate / 内核 CONFIG_HZ`、MTU 和 32 KiB 下限动态计算，绝对上限约 2 GiB，可覆盖 1 Tbit/s@100Hz；普通速率仍只得到对应的小 bucket。无法读取内核配置时保守使用 250Hz，不会用 `getconf CLK_TCK` 的用户态 USER_HZ 代替内核调度频率。
 - `cburst` 使用 `2 × MTU`；单 class 场景的 quantum 使用 `10 × MTU`，最大 60000 字节。
 - 固定 handle 为 `1:`、`1:10`、`10:`，重复执行使用 `replace`，不会不断叠加层级。
-- FQ/FQ-CoDel 会保存并重放 `tc qdisc show` 可恢复的参数；多队列物理网卡的 `mq` 根节点会逐硬件队列保存并重建 `fq`、`fq_codel`、`pfifo_fast`、`pfifo`、`bfifo` 或 `noqueue` 叶子。发现未知 root qdisc（例如自建 CAKE），或 `mq` 下存在无法安全重放的自定义叶子时拒绝覆盖。
+- FQ/FQ-CoDel 会保存并重放 `tc qdisc show` 可恢复的参数；`mq` 根节点会按活动 TX 保存并校验 `fq`、`fq_codel`、`pfifo_fast`、`pfifo`、`bfifo` 或 `noqueue` 叶子。发现未知 root qdisc（例如自建 CAKE），或 `mq` 下存在无法安全重放的自定义叶子时拒绝覆盖。
 
 本工具只处理 egress，不自动创建 IFB，也不做 ingress shaping。
 

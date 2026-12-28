@@ -864,10 +864,9 @@ tcp_restore_runtime_preflight() {
     }
     tc qdisc show dev "$iface" >/dev/null 2>&1 || { die "无法读取 $iface 的 qdisc；恢复尚未开始"; return 1; }
     tc class show dev "$iface" >/dev/null 2>&1 || { die "无法读取 $iface 的 class；恢复尚未开始"; return 1; }
-    qdisc_filter_guard "$iface" || return 1
-    if [[ -f "$BASELINE_DIR/qdisc.txt" ]] && ! mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt"; then
-        die "$iface 的 MQ 基线与当前 TX queue 数不一致，恢复尚未开始"
-        return 1
+    qdisc_guard "$iface" || return 1
+    if [[ -f "$BASELINE_DIR/qdisc.txt" ]]; then
+        mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" || return 1
     fi
     keys=$(tcp_baseline_sysctl_keys) || {
         die "无法完整枚举恢复目标 sysctl；恢复尚未开始"

@@ -3,7 +3,7 @@
 # This file is assembled from src/*.sh by scripts/build.sh.
 # shellcheck shell=bash
 
-SCRIPT_VERSION="8.0.9"
+SCRIPT_VERSION="8.0.10"
 SCRIPT_NAME="bbrv3-lite"
 PROJECT_REPO="ike-sh/bbrv3-lite"
 PROJECT_URL="https://github.com/${PROJECT_REPO}"
@@ -857,7 +857,7 @@ detect_tx_queues() {
 }
 detect_driver() {
     local path
-    path=$(readlink -f "/sys/class/net/$1/device/driver" 2>/dev/null || true)
+    path=$(readlink -f "${BBRV3_SYS_CLASS_NET_ROOT:-/sys/class/net}/$1/device/driver" 2>/dev/null || true)
     [[ -n "$path" ]] && basename "$path" || printf 'virtual\n'
 }
 detect_offload_summary() {
@@ -2448,7 +2448,7 @@ tcp_baseline_unit_state_validate() {
 }
 
 tcp_baseline_qdisc_validate() {
-    local file="$1" root_count kind rows unsupported handle expected_count
+    local file="$1" root_count kind rows handle
     tcp_baseline_regular_file "$file" || { tcp_baseline_invalid "qdisc 快照缺失或类型非法"; return 1; }
     [[ -s "$file" ]] || { tcp_baseline_invalid "qdisc 快照为空"; return 1; }
     root_count=$(awk '$1=="qdisc" && $0~/ root([[:space:]]|$)/ {count++} END {print count+0}' "$file") || return 1
@@ -2460,28 +2460,20 @@ tcp_baseline_qdisc_validate() {
         fq|fq_codel|noqueue|pfifo_fast) ;;
         mq)
             rows=$(mq_child_replay_rows_from_stream < "$file") || { tcp_baseline_invalid "mq 子队列无法解析"; return 1; }
-            expected_count=$(mq_child_candidate_count_from_stream < "$file") || { tcp_baseline_invalid "mq 子队列无法计数"; return 1; }
-            mq_child_rows_validate "$rows" "$expected_count" || { tcp_baseline_invalid "mq 子队列集合不完整、重复或格式非法"; return 1; }
-            unsupported=$(awk -F'\t' '$2!="fq" && $2!="fq_codel" && $2!="pfifo_fast" && $2!="pfifo" && $2!="bfifo" && $2!="noqueue" {print $2; exit}' <<< "$rows")
-            [[ -z "$unsupported" ]] || { tcp_baseline_invalid "mq 含不可安全重放的子队列: $unsupported"; return 1; }
+            mq_child_rows_validate "$rows" || { tcp_baseline_invalid "mq 子队列集合不完整、重复或格式非法"; return 1; }
             ;;
         *) tcp_baseline_invalid "qdisc root 不可安全重放: ${kind:-missing}"; return 1 ;;
     esac
 }
 
 tcp_baseline_native_validate() {
-    local directory="$1" name route_file kind rows class_rows expected_count class_count handle
+    local directory="$1" name route_file kind
     tcp_baseline_sysctl_validate "$directory/sysctl.tsv" "$TCP_BASELINE_VALIDATED_SYSCTL_SCHEMA" || return 1
     tcp_baseline_qdisc_validate "$directory/qdisc.txt" || return 1
     tcp_baseline_regular_file "$directory/class.txt" || { tcp_baseline_invalid "class 快照缺失或类型非法"; return 1; }
     kind=$(awk '$1=="qdisc" && $0~/ root([[:space:]]|$)/ {print $2; exit}' "$directory/qdisc.txt")
-    handle=$(root_qdisc_handle_from_stream < "$directory/qdisc.txt")
     if [[ "$kind" == mq ]]; then
-        rows=$(mq_child_replay_rows_from_stream < "$directory/qdisc.txt") || return 1
-        expected_count=$(mq_child_candidate_count_from_stream < "$directory/qdisc.txt") || return 1
-        class_rows=$(mq_class_replay_rows_from_stream < "$directory/class.txt") || return 1
-        class_count=$(mq_class_candidate_count_from_stream < "$directory/class.txt") || return 1
-        [[ "$class_count" == "$expected_count" ]] && mq_class_rows_validate "$rows" "$class_rows" "$handle" "$expected_count" || {
+        mq_snapshot_view "$directory/qdisc.txt" "$directory/class.txt" >/dev/null || {
             tcp_baseline_invalid "mq class 快照与 qdisc 子队列不完整或不一致"
             return 1
         }
@@ -2621,6 +2613,18 @@ capture_runtime_sysctls() {
     return 0
 }
 
+capture_baseline_qdisc() {
+    local iface="$1" directory="$2" kind
+    kind=$(root_qdisc_kind "$iface") || return 1
+    if [[ "$kind" == mq ]]; then
+        mq_live_view "$iface" "$directory" native >/dev/null
+    else
+        tc qdisc show dev "$iface" > "$directory/qdisc.txt" 2>/dev/null &&
+            tc class show dev "$iface" > "$directory/class.txt" 2>/dev/null &&
+            [[ "$(root_qdisc_kind_from_stream < "$directory/qdisc.txt")" == "$kind" ]]
+    fi
+}
+
 capture_baseline() {
     local iface="$1" provenance="${2:-native}" temp_dir="" sysctl_keys_csv
     if [[ -e "$BASELINE_DIR" || -L "$BASELINE_DIR" ]]; then
@@ -2653,8 +2657,7 @@ capture_baseline() {
             "$TCP_BASELINE_SCHEMA" "$TCP_BASELINE_FORMAT" "$TCP_BASELINE_NATIVE_SCOPE" "$TCP_BASELINE_ROUTE_DUMPS" \
             "$(utc_now)" "$SCRIPT_VERSION" "$provenance" "$iface" "$TCP_SYSCTL_SCHEMA" "$sysctl_keys_csv" > "$temp_dir/manifest" ||
        ! capture_runtime_sysctls > "$temp_dir/sysctl.tsv" ||
-       ! tc qdisc show dev "$iface" > "$temp_dir/qdisc.txt" 2>/dev/null ||
-       ! tc class show dev "$iface" > "$temp_dir/class.txt" 2>/dev/null ||
+       ! capture_baseline_qdisc "$iface" "$temp_dir" ||
        ! ip -4 route show table all > "$temp_dir/routes-v4.txt" 2>/dev/null ||
        ! ip -6 route show table all > "$temp_dir/routes-v6.txt" 2>/dev/null ||
        ! ip -4 route show default > "$temp_dir/default-route-v4.txt" 2>/dev/null ||
@@ -2668,7 +2671,8 @@ capture_baseline() {
        ! capture_unit_state "$SERVICE_NAME" "$temp_dir/service.unit" ||
        ! capture_unit_state bbr-optimize-persist.service "$temp_dir/legacy-service.unit" ||
        ! chmod -R go-rwx "$temp_dir" ||
-       ! tcp_baseline_validate "$temp_dir"; then
+       ! tcp_baseline_validate "$temp_dir" ||
+       ! mq_snapshot_queue_preflight "$iface" "$temp_dir/qdisc.txt"; then
         remove_tree_within "$temp_dir" "$STATE_DIR" || true
         die "TCP 基线捕获不完整或当前 qdisc 不可安全重放；没有发布基线"
         return 1
@@ -3150,6 +3154,7 @@ route_set_identity_without_initial_windows() {
 # -----------------------------------------------------------------------------
 
 TC_SESSION_HTB_IFACE=""
+TC_BUILDING_HTB=""
 TC_TRIAL_IFACE=""
 TC_TRIAL_SNAPSHOT=""
 QDISC_DEFAULT_TRANSACTION_ACTIVE=0
@@ -3263,7 +3268,7 @@ root_qdisc_replay_args() {
 }
 
 qdisc_handle_valid() {
-    [[ "${1:-}" =~ ^[[:xdigit:]]+:$ ]]
+    [[ "${1:-}" =~ ^[[:xdigit:]]{1,4}:$ ]]
 }
 
 root_qdisc_handle_from_stream() {
@@ -3332,52 +3337,128 @@ restore_classless_root_snapshot() {
     root_qdisc_snapshot_matches "$iface" "$kind" "$handle" "$args_string"
 }
 
-mq_child_replay_rows_from_stream() {
-    awk '
-        {
-            lines[NR]=$0
-            if($1=="qdisc" && $0~/ root([[:space:]]|$)/ && $3 ~ /^[[:xdigit:]]+:$/) {
-                root_handle=$3; root_major=$3; sub(/:$/, "", root_major)
-            }
+# Linux sch_mq walks num_tx_queues classes but only hashes the active
+# real_num_tx_queues children. Validate entire sets, never a prefix of tc output.
+# A view is a summary followed by one canonical replay row per active queue.
+# Both sides of a comparison must independently prove a complete class mapping.
+mq_class_rows_validate() {
+    local mode="$1" inventory="${2:-}" context="${3:-MQ}"
+    LC_ALL=C awk -v mode="$mode" -v inventory="$inventory" -v context="$context" '
+        function invalid(why) { if(!reason) reason=why }
+        function hex(s,    i,v) {
+            if(length(s)>4 || s !~ /^[[:xdigit:]]+$/) return -1
+            for(i=1;i<=length(s);i++) v=16*v+index("0123456789abcdef",tolower(substr(s,i,1)))-1
+            return v+0
         }
+        function handle(s,    h) {
+            if(s !~ /^[[:xdigit:]]+:$/) return -1
+            h=hex(substr(s,1,length(s)-1))
+            return h
+        }
+        function minor(s,    a,m) {
+            if(split(s,a,":")!=2 || (a[1]!="" && hex(a[1])!=root)) return -1
+            m=hex(a[2])
+            return m>0 ? m : -1
+        }
+        function valid_mac(s,    a,i) {
+            if(split(s,a,":")!=6) return 0
+            for(i=1;i<=6;i++) if(length(a[i])!=2 || hex(a[i])<0) return 0
+            return 1
+        }
+        function metadata(line,    a) {
+            if(split(line,a,"\t")!=5 || a[1]!="MQ_TOPOLOGY" || a[2]!~/^[a-zA-Z0-9_.:-]+$/ ||
+               length(a[2])>15 || a[2]~/^(auto|[.][.]?)$/ || !valid_mac(a[3]) ||
+               a[4]!~/^[1-9][0-9]*$/ || a[4]>65535 ||
+               (a[5]!="unknown" && (a[5]!~/^[1-9][0-9]*$/ || a[5]>65535))) {
+                invalid("队列证据格式非法"); return
+            }
+            iface=a[2]; mac=a[3]; tx=a[4]+0; cap=a[5]
+        }
+        BEGIN { tx=cap="unknown"; iface=mac="-"; if(mode=="live") metadata(inventory) }
+        !NF {next}
+        $1=="KIND" || $1=="RATE" || $1=="ARGS" {
+            if(mode=="live" || !((NR==1 && $0=="KIND\tmq") || (NR==2 && $0=="RATE\t") || (NR==3 && $0=="ARGS\t")))
+                invalid("异常快照头")
+            next
+        }
+        $1=="MQ_TOPOLOGY" {
+            if(mode=="live" || meta++) invalid("重复或非预期的队列证据")
+            else metadata($0)
+            next
+        }
+        $1=="qdisc" && $4=="root" {
+            roots++; root=handle($3)
+            if($2!="mq" || root<0 || root==65535 ||
+               !(NF==4 || (NF==6 && $5=="refcnt" && $6~/^[0-9]+$/))) invalid("MQ root 类型、handle 或参数非法")
+            next
+        }
+        $1=="qdisc" && ($2=="clsact" || $2=="ingress") && $3=="ffff:" && $4=="parent" && $5=="ffff:fff1" {next}
+        $1=="qdisc" {children[++n]=$0; next}
+        $1=="class" {classes[++k]=$0; next}
+        {invalid("无法识别的 TC 层级或快照记录")}
         END {
-          for(n=1;n<=NR;n++) {
-            $0=lines[n]
-            if($1!="qdisc" || $0~/ root([[:space:]]|$)/) continue
-            parent=""; handle=""; start=0; bands=3
-            if($3 ~ /^[[:xdigit:]]+:$/) handle=$3
-            for(i=1;i<=NF;i++) if($i=="parent" && $(i+1) ~ /^([[:xdigit:]]+)?:[[:xdigit:]]+$/) {
-                parent=$(i+1); start=i+2; break
+            if(roots!=1) invalid("缺少唯一的 MQ root")
+            for(j=1;j<=n;j++) {
+                $0=children[j]; m=minor($5); h=handle($3)
+                if($4!="parent" || m<1) {invalid("子队列 parent 非法或 major 不匹配 " $5); continue}
+                if(m in child) invalid("重复 parent " $5)
+                if($2!~/^(fq|fq_codel|pfifo_fast|pfifo|bfifo|noqueue)$/) invalid("不支持的子队列 " $2)
+                if(h<0 || h==65535 || (h && (h==root || handles[h]++)) || ($2=="noqueue" && h)) invalid("非法或重复的叶子 handle " $3)
+                if(!h && zero!="" && zero!=$2) invalid("内核默认叶子类型不一致")
+                if(!h) zero=$2
+                child[m]=h; kind[m]=$2; args=""; bands=weights=0
+                for(i=6;i<=NF;i++) {
+                    if($i=="refcnt") {if($(++i)!~/^[0-9]+$/) invalid("refcnt 非法"); continue}
+                    # tc versions differ in their ability to parse these dumps.
+                    # Only omit verified kernel defaults from the replay argv.
+                    if($i=="bands" || $i=="weights" || $i=="priomap") {
+                        if($i=="bands" && ($2=="fq" || $2=="pfifo_fast") && !bands++)
+                            defaults="3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1"
+                        else if($i=="weights" && $2=="fq" && !weights++)
+                            defaults="589824 196608 65536"
+                        else {invalid("异常或重复的叶子调度参数"); break}
+                        fields=split(defaults,expected," ")
+                        for(t=1;t<=fields;t++) if($(++i)!=expected[t]) {
+                            invalid("无法安全重放自定义 bands、priomap 或 weights"); break
+                        }
+                        continue
+                    }
+                    if($i~/^(parent|root|handle|leaf|classid|qdisc|class)$/) invalid("异常子队列层级")
+                    token=$i; if(token~/^[0-9]+[pb]$/) sub(/[pb]$/,"",token)
+                    args=args (args?" ":"") token
+                }
+                params[m]=args
             }
-            if(parent=="") continue
-            parent_major=parent; sub(/:.*/, "", parent_major)
-            if(parent_major!="" && parent_major!=root_major) continue
-            kind=$2; out=""
-            for(i=start;i<=NF;i++) {
-                if($i=="refcnt") {i++; continue}
-                if($i=="bands") {bands=$(i+1); i++; continue}
-                if($i=="priomap") {i+=16; continue}
-                if($i=="weights") {i+=bands; continue}
-                token=$i; if(token ~ /^[0-9]+[pb]$/) sub(/[pb]$/, "", token)
-                out=out (out?" ":"") token
+            if(tx=="unknown") active=n; else active=tx
+            if(active<1) invalid("没有活动 TX 队列")
+            for(i=1;i<=active;i++) if(!(i in child)) {invalid("tx-" (i-1) " 缺少对应的子 Qdisc"); break}
+            if(n!=active) invalid("活动 TX 与可见子队列数量不一致")
+            if(mode!="children") {
+                for(j=1;j<=k;j++) {
+                    $0=classes[j]; m=minor($3)
+                    if($2!="mq" || $4!="root" || m<1 || !(NF==4 || (NF==6 && $5=="leaf"))) {
+                        invalid("Class 类型、ID、major 或层级非法 " $3); continue
+                    }
+                    if(seen[m]++) invalid("重复 Class " $3)
+                    if(m>active && NF!=4) invalid("非活动 Class 存在显式 leaf " $3)
+                    if(m<=active && (NF==6 ? handle($6) : 0)!=child[m]) invalid("Class 与叶子 handle 不匹配 " $3)
+                }
+                for(i=1;i<=active;i++) if(!seen[i]) {invalid("tx-" (i-1) " 缺少活动 Class"); break}
+                if(cap=="unknown" && k!=active) invalid("额外 Class 缺少独立 numtxqueues 容量证据")
+                if(cap!="unknown" && k!=cap) invalid("Class 数与分配容量冲突")
+                for(i=1;i<=k;i++) if(!seen[i]) {invalid("Class ID 越界或缺失 " sprintf(":%x",i)); break}
             }
-            printf "%s\t%s\t%s\t%s\n", parent, kind, handle, out
-          }
-        }' | LC_ALL=C sort
+            if(reason) {
+                printf "%s 拓扑校验失败，活动 TX %s，可见子队列 %d，MQ Class %d，分配容量 %s，原因：%s\n",context,tx,n,k,cap,reason > "/dev/stderr"
+                exit 1
+            }
+            if(mode!="children") printf "%x:\t%d\t%d\t%s\t%s\t%s\n",root,n,k,iface,mac,cap
+            for(i=1;i<=n;i++)
+                printf "%s:%x\t%s\t%x:\t%s\n",(root?sprintf("%x",root):""),i,kind[i],child[i],params[i]
+        }'
 }
 
-mq_child_candidate_count_from_stream() {
-    awk '
-        $1=="qdisc" && $0!~/ root([[:space:]]|$)/ {
-            parent=""
-            for(i=1;i<=NF;i++) if($i=="parent") {parent=$(i+1); break}
-            major=parent; sub(/:.*/, "", major)
-            if(major=="ffff") next
-            count++
-        }
-        END {print count+0}
-    '
-}
+mq_child_replay_rows_from_stream() { mq_class_rows_validate children; }
 
 mq_zero_handle_default_kind_from_rows() {
     local rows="$1"
@@ -3392,32 +3473,215 @@ mq_zero_handle_default_kind_from_rows() {
     ' <<< "$rows"
 }
 
+# The name set must be exactly tx-0 .. tx-(N-1). Counting directories alone
+# would accept a gap or a renamed queue. Keep inode evidence local to capture.
 interface_tx_queue_count() {
-    local iface="$1" path count=0
-    for path in "${BBRV3_SYS_CLASS_NET_ROOT:-/sys/class/net}/$iface"/queues/tx-*; do
-        [[ -e "$path" ]] && ((count+=1))
+    local dir="${BBRV3_SYS_CLASS_NET_ROOT:-/sys/class/net}/$1/queues" path count=0 max=-1 idx
+    [[ -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+    for path in "$dir"/tx-*; do
+        [[ "$path" != "$dir/tx-*" || -e "$path" ]] || continue
+        [[ -d "$path" && ! -L "$path" ]] || return 1
+        idx=${path##*/tx-}
+        [[ "$idx" =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( idx < 65535 )) || return 1
+        if (( idx > max )); then max=$idx; fi
+        ((count+=1))
     done
+    (( max + 1 == count )) || return 1
     printf '%s\n' "$count"
 }
 
-mq_tx_queue_count_matches() {
-    local iface="$1" expected_count="$2" actual_count
-    is_uint "$expected_count" && (( expected_count > 1 )) || return 1
-    actual_count=$(interface_tx_queue_count "$iface") || return 1
-    is_uint "$actual_count" && (( actual_count == expected_count ))
+mq_inventory() {
+    local iface="$1" tx link capacity mac
+    tx=$(interface_tx_queue_count "$iface") || { die "$iface 的 MQ 活动 TX 无法读取或索引不连续（unknown）"; return 1; }
+    (( tx > 0 )) || { die "$iface 的 MQ 活动 TX 为 0，拒绝修改"; return 1; }
+    mac=$(nic_current_mac "$iface") || return 1
+    [[ "$mac" != unknown ]] || { die "$iface 的 MQ 网卡身份不可读"; return 1; }
+    link=$(ip -d link show dev "$iface" 2>/dev/null) || { die "$iface 的 MQ 分配容量读取失败（numtxqueues unavailable）"; return 1; }
+    capacity=$(awk '{
+        for(i=1;i<=NF;i++) if($i=="numtxqueues") {hits++; value=$(i+1)}
+    } END {
+        if(!hits) print "unknown"
+        else if(hits!=1 || value!~/^[1-9][0-9]*$/ || value>65535) exit 1
+        else print value
+    }' <<< "$link") || { die "$iface 的 numtxqueues 非法或不唯一"; return 1; }
+    printf 'MQ_TOPOLOGY\t%s\t%s\t%s\t%s\n' "$iface" "$mac" "$tx" "$capacity"
+}
+
+mq_capture_identity() {
+    local dir="${BBRV3_SYS_CLASS_NET_ROOT:-/sys/class/net}/$1"
+    mq_inventory "$1" || return 1
+    if [[ -e "$dir/ifindex" ]]; then
+        local ifindex
+        read -r ifindex < "$dir/ifindex" && is_uint "$ifindex" && (( ifindex > 0 )) || return 1
+        printf 'ifindex=%s\n' "$ifindex"
+    fi
+    stat -Lc '%d:%i' "$dir" "$dir"/queues/tx-* || return 1
+}
+
+# Combined action snapshots keep their original header. Native baselines keep
+# raw tc dumps byte-for-byte and store the same single evidence row separately.
+mq_snapshot_view() {
+    local file="$1" classes="${2:-$1}" evidence
+    [[ -f "$file" && ! -L "$file" && -f "$classes" && ! -L "$classes" ]] || return 1
+    if [[ "$classes" == "$file" ]]; then
+        mq_class_rows_validate snapshot < "$file"
+    else
+        evidence="$(dirname "$file")/mq-topology.tsv"
+        local -a inputs=("$file" "$classes")
+        if [[ -e "$evidence" || -L "$evidence" ]]; then
+            [[ -f "$evidence" && ! -L "$evidence" ]] && awk 'NR!=1 || $1!="MQ_TOPOLOGY" {exit 1} END {if(NR!=1) exit 1}' "$evidence" || return 1
+            inputs+=("$evidence")
+        fi
+        local combined
+        combined=$(awk '
+            NF && FILENAME==ARGV[1] && $1!="qdisc" {exit 1}
+            NF && FILENAME==ARGV[2] && $1!="class" {exit 1}
+            NF {print}
+        ' "${inputs[@]}") || return 1
+        mq_class_rows_validate snapshot <<< "$combined"
+    fi
+}
+
+# Metadata is optional only for the original one-class-per-child format.
+# Never use a saved count instead of reading the current device.
+mq_view_preflight() {
+    local iface="$1" view="$2" inventory count classes name mac cap current_mac active allocated
+    inventory=$(mq_inventory "$iface") || return 1
+    IFS=$'\t' read -r _ _ current_mac active allocated <<< "$inventory"
+    IFS=$'\t' read -r _ count classes name mac cap <<< "$view"
+    if [[ "$mac" != - && ( "$name" != "$iface" || "$mac" != "$current_mac" ) ]]; then
+        die "$iface 的 MQ 快照网卡身份漂移，拒绝恢复"; return 1
+    fi
+    if [[ "$active" != "$count" || ( "$allocated" != unknown && "$allocated" != "$classes" ) ||
+          ( "$allocated" == unknown && "$cap" != unknown ) ]]; then
+        die "$iface 的 MQ 拓扑与快照不兼容，活动 TX $active，快照子队列 $count，快照 MQ Class $classes，当前分配容量 $allocated"
+        return 1
+    fi
 }
 
 mq_snapshot_queue_preflight() {
-    local iface="$1" file="$2" kind expected_count
+    local iface="$1" file="$2" kind classes="$2" view
     [[ -f "$file" && ! -L "$file" ]] || return 1
-    kind=$(awk '$1=="qdisc" && $0~/ root([[:space:]]|$)/ {print $2; exit}' "$file")
+    kind=$(root_qdisc_kind_from_stream < "$file") || return 1
     [[ "$kind" == mq ]] || return 0
-    expected_count=$(mq_child_candidate_count_from_stream < "$file") || return 1
-    mq_tx_queue_count_matches "$iface" "$expected_count"
+    if [[ "${file##*/}" == qdisc.txt ]]; then classes="$(dirname "$file")/class.txt"; fi
+    view=$(mq_snapshot_view "$file" "$classes") || return 1
+    mq_view_preflight "$iface" "$view" || return 1
+    # Check the current tree too, before a multi-NIC rollback writes sysctls.
+    if [[ "$TC_BUILDING_HTB" == "$iface" ]]; then
+        partial_htb_guard "$iface"
+    else
+        qdisc_guard "$iface"
+    fi
+}
+
+# Return only validated, normalized data on stdout. Audit filters against the
+# very same qdisc/class dump, including all inactive selectors.
+mq_live_view() {
+    local iface="$1" before after inventory qdisc_text class_text view driver
+    before=$(mq_capture_identity "$iface") || return 1
+    inventory="${before%%$'\n'*}"
+    qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || { die "$iface 的 MQ qdisc 读取失败"; return 1; }
+    class_text=$(tc class show dev "$iface" 2>/dev/null) || { die "$iface 的 MQ Class 读取失败"; return 1; }
+    driver=$(mq_driver "$iface")
+    view=$(mq_class_rows_validate live "$inventory" "[x] $iface（驱动 $driver）MQ" <<< "$qdisc_text"$'\n'"$class_text") || return 1
+    qdisc_filter_guard "$iface" "$qdisc_text" "$class_text" || return 1
+    after=$(mq_capture_identity "$iface") || return 1
+    [[ "$before" == "$after" ]] || { die "$iface 的 MQ 快照采集期间网卡身份、TX 队列或容量发生变化"; return 1; }
+    if [[ -n "${2:-}" ]]; then
+        if [[ "${3:-}" == native ]]; then
+            printf '%s\n' "$qdisc_text" > "$2/qdisc.txt" &&
+                printf '%s\n' "$class_text" > "$2/class.txt" &&
+                printf '%s\n' "$inventory" > "$2/mq-topology.tsv" || return 1
+        else
+            printf '%s\n' "$inventory" "$qdisc_text" "$class_text" >> "$2" || return 1
+        fi
+    fi
+    printf '%s\n' "$view"
+}
+
+mq_driver() {
+    local driver
+    driver=$(detect_driver "$1") || driver=unknown
+    [[ "$driver" != virtual && -n "$driver" ]] || driver=unknown
+    printf '%s\n' "$driver"
+}
+
+mq_view_summary() {
+    local active classes iface cap
+    IFS=$'\t' read -r _ active classes iface _ cap <<< "$1"
+    printf '%s（驱动 %s）MQ 拓扑检查通过，活动 TX %s，可见子队列 %s，MQ Class %s，非活动 Class %s，分配容量 %s\n' \
+        "$iface" "$(mq_driver "$iface")" "$active" "$active" "$classes" "$((classes-active))" "$cap"
+}
+
+mq_qdisc_snapshot_matches() {
+    local iface="$1" saved="$2" live="${3:-}" root count classes
+    if [[ -z "$live" ]]; then live=$(mq_live_view "$iface") || return 1; fi
+    IFS=$'\t' read -r root count classes _ <<< "$saved"
+    [[ "$live" == "$root"$'\t'"$count"$'\t'"$classes"$'\t'* && "${live#*$'\n'}" == "${saved#*$'\n'}" ]] || return 1
+    mq_view_preflight "$iface" "$saved"
+}
+
+restore_mq_qdisc_snapshot_replay() {
+    local iface="$1" root_handle="$2" rows="$3"
+    local parent kind args_string handle current_handle
+    local -a args=()
+    if [[ "$root_handle" == 0: ]]; then
+        # An existing implicit mq 0: cannot itself be deleted. Only after
+        # validation, move to an explicit root for the kernel recreation.
+        current_handle=$(root_qdisc_handle "$iface") && qdisc_handle_valid "$current_handle" || return 1
+        if [[ "$current_handle" == 0: ]]; then
+            tc qdisc replace dev "$iface" root fq || return 1
+        fi
+        tc qdisc del dev "$iface" root >/dev/null 2>&1 || return 1
+    else
+        replace_root_qdisc_snapshot "$iface" mq "$root_handle" >/dev/null 2>&1 || return 1
+    fi
+    [[ "$(root_qdisc_kind "$iface")" == mq && "$(root_qdisc_handle "$iface")" == "$root_handle" ]] || return 1
+    while IFS=$'\t' read -r parent kind handle args_string; do
+        [[ "$handle" != 0: ]] || continue
+        args=(); [[ -z "$args_string" ]] || read -r -a args <<< "$args_string"
+        replace_child_qdisc_snapshot "$iface" "$parent" "$kind" "$handle" "${args[@]}" >/dev/null 2>&1 || return 1
+    done <<< "$rows"
+}
+
+restore_mq_qdisc_snapshot() {
+    local iface="$1" file="$2" class_file="${3:-$2}" saved root_handle rows zero_kind current live
+    local rc=0
+    saved=$(mq_snapshot_view "$file" "$class_file") || return 1
+    mq_view_preflight "$iface" "$saved" || return 1
+    current=$(root_qdisc_kind "$iface") || return 1
+    if [[ "$current" == mq ]]; then
+        live=$(mq_live_view "$iface") || return 1
+        if mq_qdisc_snapshot_matches "$iface" "$saved" "$live"; then return 0; fi
+    elif [[ "$current" == htb && "$TC_BUILDING_HTB" == "$iface" ]]; then
+        # Only the root just created by this apply may lack its class/FQ leaf.
+        # A concurrent extra class, custom leaf or filter still blocks rollback.
+        partial_htb_guard "$iface" || return 1
+    else
+        qdisc_guard "$iface" || return 1
+    fi
+    mq_view_preflight "$iface" "$saved" || return 1
+    root_handle="${saved%%$'\t'*}"; rows="${saved#*$'\n'}"
+    zero_kind=$(mq_zero_handle_default_kind_from_rows "$rows") || return 1
+    local original_default="" actual_default
+    if [[ -n "$zero_kind" ]]; then
+        original_default=$(sysctl -n net.core.default_qdisc 2>/dev/null) || return 1
+        qdisc_default_transaction_begin "$zero_kind" || return 1
+    fi
+    restore_mq_qdisc_snapshot_replay "$iface" "$root_handle" "$rows" || rc=$?
+    if (( rc == 0 )); then mq_qdisc_snapshot_matches "$iface" "$saved" || rc=1; fi
+    if [[ -n "$zero_kind" ]]; then
+        qdisc_default_transaction_restore || rc=1
+        actual_default=$(sysctl -n net.core.default_qdisc 2>/dev/null) || rc=1
+        [[ "$actual_default" == "$original_default" ]] || rc=1
+    fi
+    (( rc == 0 )) || return 1
+    mq_qdisc_snapshot_matches "$iface" "$saved"
 }
 
 mq_child_rows_validate() {
-    local rows="$1" expected_count="${2:-}" actual_count
+    local rows="$1"
     [[ -n "$rows" ]] || return 1
     awk -F'\t' '
         NF < 3 {bad=1; next}
@@ -3428,173 +3692,12 @@ mq_child_rows_validate() {
         $3!="0:" && seen_handle[$3]++ > 0 {bad=1}
         END {exit bad || NR==0}
     ' <<< "$rows" || return 1
-    mq_zero_handle_default_kind_from_rows "$rows" >/dev/null || return 1
-    if [[ -n "$expected_count" ]]; then
-        is_uint "$expected_count" || return 1
-        actual_count=$(awk 'NF {count++} END {print count+0}' <<< "$rows")
-        (( actual_count == expected_count )) || return 1
-    fi
-}
-
-mq_class_replay_rows_from_stream() {
-    awk '$1=="class" {
-        leaf=""
-        for(i=1;i<=NF;i++) if($i=="leaf") {leaf=$(i+1); break}
-        printf "%s\t%s\t%s\t%s\n", $3, $2, $4, leaf
-    }'
-}
-
-mq_class_candidate_count_from_stream() {
-    awk '$1=="class" {count++} END {print count+0}'
-}
-
-mq_parent_canonical() {
-    local root_handle="$1" parent="$2" root_major="${1%:}" parent_major
-    qdisc_handle_valid "$root_handle" || return 1
-    [[ "$parent" =~ ^([[:xdigit:]]+)?:[[:xdigit:]]+$ ]] || return 1
-    parent_major="${parent%%:*}"
-    if [[ -z "$parent_major" ]]; then
-        printf '%s%s\n' "$root_major" "$parent"
-    elif [[ "$parent_major" == "$root_major" ]]; then
-        printf '%s\n' "$parent"
-    else
-        return 1
-    fi
-}
-
-mq_class_rows_validate() {
-    local qdisc_rows="$1" class_rows="$2" root_handle="$3" expected_count="$4"
-    local parent kind handle args classid class_kind relation leaf canonical actual_count
-    local -A class_leaf=() seen_class=()
-    qdisc_handle_valid "$root_handle" || return 1
-    is_uint "$expected_count" || return 1
-    actual_count=$(awk 'NF {count++} END {print count+0}' <<< "$class_rows")
-    (( actual_count == expected_count )) || return 1
-    while IFS=$'\t' read -r classid class_kind relation leaf; do
-        [[ -n "$classid" && "$class_kind" == mq && "$relation" == root ]] || return 1
-        canonical=$(mq_parent_canonical "$root_handle" "$classid") || return 1
-        [[ -z "${seen_class[$canonical]+x}" ]] || return 1
-        seen_class["$canonical"]=1
-        [[ -z "$leaf" ]] || qdisc_handle_valid "$leaf" || return 1
-        class_leaf["$canonical"]="$leaf"
-    done <<< "$class_rows"
-    while IFS=$'\t' read -r parent kind handle args; do
-        canonical=$(mq_parent_canonical "$root_handle" "$parent") || return 1
-        [[ -n "${seen_class[$canonical]+x}" ]] || return 1
-        leaf="${class_leaf[$canonical]}"
-        if [[ "$handle" == 0: ]]; then
-            [[ -z "$leaf" || "$leaf" == 0: ]] || return 1
-        else
-            [[ "$leaf" == "$handle" ]] || return 1
-        fi
-    done <<< "$qdisc_rows"
-}
-
-mq_qdisc_snapshot_matches() {
-    local iface="$1" file="$2" class_file="${3:-$2}" root_handle rows expected_count
-    local live_qdisc_text live_class_text live_rows live_class_rows live_count live_class_count
-    root_handle=$(root_qdisc_handle_from_stream < "$file")
-    qdisc_handle_valid "$root_handle" || return 1
-    rows=$(mq_child_replay_rows_from_stream < "$file") || return 1
-    expected_count=$(mq_child_candidate_count_from_stream < "$file") || return 1
-    mq_child_rows_validate "$rows" "$expected_count" || return 1
-    [[ -f "$class_file" && ! -L "$class_file" ]] || return 1
-    live_qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || return 1
-    [[ "$(root_qdisc_kind_from_stream <<< "$live_qdisc_text")" == mq &&
-       "$(root_qdisc_handle_from_stream <<< "$live_qdisc_text")" == "$root_handle" ]] || return 1
-    live_rows=$(mq_child_replay_rows_from_stream <<< "$live_qdisc_text") || return 1
-    live_count=$(mq_child_candidate_count_from_stream <<< "$live_qdisc_text") || return 1
-    mq_child_rows_validate "$live_rows" "$live_count" || return 1
-    [[ "$live_count" == "$expected_count" && "$live_rows" == "$rows" ]] || return 1
-    live_class_text=$(tc class show dev "$iface" 2>/dev/null) || return 1
-    live_class_rows=$(mq_class_replay_rows_from_stream <<< "$live_class_text") || return 1
-    live_class_count=$(mq_class_candidate_count_from_stream <<< "$live_class_text") || return 1
-    [[ "$live_class_count" == "$expected_count" ]] || return 1
-    mq_class_rows_validate "$live_rows" "$live_class_rows" "$root_handle" "$expected_count"
-}
-
-restore_mq_qdisc_snapshot_replay() {
-    local iface="$1" root_handle="$2" rows="$3" expected_count="$4"
-    local parent kind args_string handle live_row live_rows live_count live_qdisc_text live_class_text live_class_rows live_class_count
-    local -a args=()
-    if [[ "$root_handle" == 0: ]]; then
-        live_rows=$(tc qdisc show dev "$iface" 2>/dev/null | mq_child_replay_rows_from_stream) || return 1
-        if [[ "$(root_qdisc_kind "$iface" 2>/dev/null)" != mq ||
-              "$(root_qdisc_handle "$iface" 2>/dev/null)" != 0: || "$live_rows" != "$rows" ]]; then
-            tc qdisc del dev "$iface" root >/dev/null 2>&1 || return 1
-        fi
-        [[ "$(root_qdisc_kind "$iface" 2>/dev/null)" == mq && "$(root_qdisc_handle "$iface" 2>/dev/null)" == 0: ]] || return 1
-    else
-        replace_root_qdisc_snapshot "$iface" mq "$root_handle" >/dev/null 2>&1 || return 1
-        [[ "$(root_qdisc_kind "$iface" 2>/dev/null)" == mq && "$(root_qdisc_handle "$iface" 2>/dev/null)" == "$root_handle" ]] || return 1
-    fi
-    while IFS=$'\t' read -r parent kind handle args_string; do
-        [[ -n "$parent" && -n "$kind" ]] || continue
-        qdisc_handle_valid "$handle" || return 1
-        live_rows=$(tc qdisc show dev "$iface" 2>/dev/null | mq_child_replay_rows_from_stream) || return 1
-        live_row=$(awk -F'\t' -v parent="$parent" '$1==parent {print; exit}' <<< "$live_rows")
-        case "$kind" in
-            fq|fq_codel|pfifo_fast|pfifo|bfifo)
-                if [[ "$handle" == 0: ]]; then
-                    [[ "$live_row" == "$parent"$'\t'"$kind"$'\t'"$handle"$'\t'"$args_string" ]] || return 1
-                else
-                    args=(); [[ -n "$args_string" ]] && read -r -a args <<< "$args_string"
-                    replace_child_qdisc_snapshot "$iface" "$parent" "$kind" "$handle" "${args[@]}" >/dev/null 2>&1 || return 1
-                fi
-                ;;
-            noqueue)
-                [[ "$live_row" == "$parent"$'\t'"$kind"$'\t'"$handle"$'\t'"$args_string" ]] || return 1
-                ;;
-            *) return 2 ;;
-        esac
-        live_rows=$(tc qdisc show dev "$iface" 2>/dev/null | mq_child_replay_rows_from_stream) || return 1
-        live_row=$(awk -F'\t' -v parent="$parent" '$1==parent {print; exit}' <<< "$live_rows")
-        [[ "$live_row" == "$parent"$'\t'"$kind"$'\t'"$handle"$'\t'"$args_string" ]] || return 1
-    done <<< "$rows"
-    live_qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || return 1
-    [[ "$(root_qdisc_kind_from_stream <<< "$live_qdisc_text")" == mq &&
-       "$(root_qdisc_handle_from_stream <<< "$live_qdisc_text")" == "$root_handle" ]] || return 1
-    live_rows=$(mq_child_replay_rows_from_stream <<< "$live_qdisc_text") || return 1
-    live_count=$(mq_child_candidate_count_from_stream <<< "$live_qdisc_text") || return 1
-    mq_child_rows_validate "$live_rows" "$live_count" || return 1
-    [[ "$live_count" == "$expected_count" && "$live_rows" == "$rows" ]] || return 1
-    live_class_text=$(tc class show dev "$iface" 2>/dev/null) || return 1
-    live_class_rows=$(mq_class_replay_rows_from_stream <<< "$live_class_text") || return 1
-    live_class_count=$(mq_class_candidate_count_from_stream <<< "$live_class_text") || return 1
-    [[ "$live_class_count" == "$expected_count" ]] || return 1
-    mq_class_rows_validate "$live_rows" "$live_class_rows" "$root_handle" "$expected_count"
-}
-
-restore_mq_qdisc_snapshot() {
-    local iface="$1" file="$2" class_file="${3:-$2}" root_handle rows expected_count class_rows class_count zero_kind
-    local rc=0 restore_default_rc=0 default_guard=0
-    root_handle=$(root_qdisc_handle_from_stream < "$file")
-    qdisc_handle_valid "$root_handle" || return 1
-    rows=$(mq_child_replay_rows_from_stream < "$file") || return 1
-    expected_count=$(mq_child_candidate_count_from_stream < "$file") || return 1
-    mq_child_rows_validate "$rows" "$expected_count" || return 1
-    [[ -f "$class_file" && ! -L "$class_file" ]] || return 1
-    class_rows=$(mq_class_replay_rows_from_stream < "$class_file") || return 1
-    class_count=$(mq_class_candidate_count_from_stream < "$class_file") || return 1
-    [[ "$class_count" == "$expected_count" ]] || return 1
-    mq_class_rows_validate "$rows" "$class_rows" "$root_handle" "$expected_count" || return 1
-    # MQ owns exactly one child qdisc per TX queue. Queue-count drift makes the
-    # saved tree impossible to replay exactly, so reject it before root writes.
-    mq_tx_queue_count_matches "$iface" "$expected_count" || return 1
-    mq_qdisc_snapshot_matches "$iface" "$file" "$class_file" && return 0
-    zero_kind=$(mq_zero_handle_default_kind_from_rows "$rows") || return 1
-    if [[ -n "$zero_kind" ]]; then
-        qdisc_default_transaction_begin "$zero_kind" || return 1
-        default_guard=1
-    fi
-    restore_mq_qdisc_snapshot_replay "$iface" "$root_handle" "$rows" "$expected_count" || rc=$?
-    if (( default_guard )); then qdisc_default_transaction_restore || restore_default_rc=$?; fi
-    (( rc == 0 && restore_default_rc == 0 )) || return 1
-    mq_qdisc_snapshot_matches "$iface" "$file" "$class_file"
+    mq_zero_handle_default_kind_from_rows "$rows" >/dev/null
 }
 
 qdisc_tree_selectors_from_stream() {
     awk '
+        function major(s) {sub(/:.*/, "", s); sub(/^0+/, "", s); return tolower(s)}
         {
             lines[NR]=$0
             if($1=="qdisc" && $0~/ root([[:space:]]|$)/) {
@@ -3615,9 +3718,10 @@ qdisc_tree_selectors_from_stream() {
                     if(parent !~ /^([[:xdigit:]]+)?:[[:xdigit:]]+$/ || $3 !~ /^[[:xdigit:]]+:$/) {
                         print "!invalid-qdisc"; continue
                     }
-                    if(parent_major!="" && parent_major!=root_major) {
+                    if(parent_major!="" && major(parent_major)!=major(root_major)) {
                         print "!foreign-qdisc"; continue
                     }
+                    if(parent_major=="" && major(root_major)!="") parent=root_major parent
                     print parent; print $3
                 } else if($1=="class") {
                     classid=$3; class_major=classid; sub(/:.*/, "", class_major)
@@ -3625,9 +3729,10 @@ qdisc_tree_selectors_from_stream() {
                     if(classid !~ /^([[:xdigit:]]+)?:[[:xdigit:]]+$/) {
                         print "!invalid-class"; continue
                     }
-                    if(class_major!="" && class_major!=root_major) {
+                    if(class_major!="" && major(class_major)!=major(root_major)) {
                         print "!foreign-class"; continue
                     }
+                    if(class_major=="" && major(root_major)!="") classid=root_major classid
                     print classid
                 }
             }
@@ -3638,8 +3743,12 @@ qdisc_tree_selectors_from_stream() {
 qdisc_tree_filters_absent() {
     local iface="$1" qdisc_text class_text selectors selector output
     local -A seen=()
-    qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || return 2
-    class_text=$(tc class show dev "$iface" 2>/dev/null) || return 2
+    if (( $# == 3 )); then
+        qdisc_text="$2"; class_text="$3"
+    else
+        qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || return 2
+        class_text=$(tc class show dev "$iface" 2>/dev/null) || return 2
+    fi
     selectors=$(printf '%s\n%s\n' "$qdisc_text" "$class_text" | qdisc_tree_selectors_from_stream) || return 2
     [[ -n "$selectors" ]] || return 2
     while IFS= read -r selector; do
@@ -3655,7 +3764,7 @@ qdisc_tree_filters_absent() {
 
 qdisc_filter_guard() {
     local iface="$1" rc=0
-    qdisc_tree_filters_absent "$iface" || rc=$?
+    qdisc_tree_filters_absent "$@" || rc=$?
     case "$rc" in
         0) return 0 ;;
         1)
@@ -3989,38 +4098,21 @@ tc_ownership_conflict_report() {
     done <<< "$selectors"
 }
 
+MQ_LAST_SUMMARY=""
+
 qdisc_guard() {
-    local iface="$1" kind detail unsupported qdisc_text class_text rows class_rows expected_count class_count handle
+    local iface="$1" kind detail qdisc_text class_text view summary
     kind=$(root_qdisc_kind "$iface") || { die "无法读取 $iface 的 root qdisc"; return 1; }
+    if [[ "$kind" == mq ]]; then
+        view=$(mq_live_view "$iface") || return 1
+        summary=$(mq_view_summary "$view") || return 1
+        if [[ "$summary" != "$MQ_LAST_SUMMARY" ]]; then log INFO "$summary"; MQ_LAST_SUMMARY="$summary"; fi
+        return 0
+    fi
     qdisc_filter_guard "$iface" || return 1
     if managed_htb "$iface" || session_owned_htb "$iface"; then return 0; fi
     case "$kind" in
         ""|fq|fq_codel|noqueue|pfifo_fast) return 0 ;;
-        mq)
-            qdisc_text=$(tc qdisc show dev "$iface" 2>/dev/null) || { die "无法完整读取 $iface 的 mq"; return 1; }
-            class_text=$(tc class show dev "$iface" 2>/dev/null) || { die "无法完整读取 $iface 的 mq class"; return 1; }
-            handle=$(root_qdisc_handle_from_stream <<< "$qdisc_text")
-            qdisc_handle_valid "$handle" || { die "$iface 的 mq root handle 非法"; return 1; }
-            rows=$(mq_child_replay_rows_from_stream <<< "$qdisc_text") || return 1
-            expected_count=$(mq_child_candidate_count_from_stream <<< "$qdisc_text") || return 1
-            mq_child_rows_validate "$rows" "$expected_count" || { die "$iface 的 mq 子队列不完整、重复或格式非法"; return 1; }
-            mq_tx_queue_count_matches "$iface" "$expected_count" || {
-                die "$iface 的 mq 子队列数与当前 TX queue 数不一致"
-                return 1
-            }
-            class_rows=$(mq_class_replay_rows_from_stream <<< "$class_text") || return 1
-            class_count=$(mq_class_candidate_count_from_stream <<< "$class_text") || return 1
-            [[ "$class_count" == "$expected_count" ]] && mq_class_rows_validate "$rows" "$class_rows" "$handle" "$expected_count" || {
-                die "$iface 的 mq class 与 qdisc 子队列不一致"
-                return 1
-            }
-            unsupported=$(awk -F'\t' '$2!="fq" && $2!="fq_codel" && $2!="pfifo_fast" && $2!="pfifo" && $2!="bfifo" && $2!="noqueue" {print $2 "@" $1}' <<< "$rows")
-            if [[ -n "$unsupported" ]]; then
-                die "拒绝覆盖含不可安全重放子队列的 mq（$iface；$unsupported）"
-                return 1
-            fi
-            return 0
-            ;;
         htb)
             detail=$(managed_htb_diagnostic "$iface")
             declare -F failure_set >/dev/null && failure_set TC_OWNERSHIP tc-ownership-conflict "root htb; $detail" || true
@@ -4041,25 +4133,30 @@ qdisc_guard() {
 
 action_qdisc_snapshot() {
     local iface="$1" file="$2" kind rate="" replay_args_string=""
-    qdisc_filter_guard "$iface" || return 1
     kind=$(root_qdisc_kind "$iface") || return 1
+    if [[ "$kind" == mq ]]; then
+        printf 'KIND\tmq\nRATE\t\nARGS\t\n' > "$file" || return 1
+        mq_live_view "$iface" "$file" >/dev/null || return 1
+        action_qdisc_snapshot_validate "$file" || return 1
+        return 0
+    fi
+    qdisc_filter_guard "$iface" || return 1
     if managed_htb "$iface" || session_owned_htb "$iface"; then
         kind="managed-htb"
         rate=$(managed_rate_mbit "$iface") || return 1
     fi
-    case "$kind" in managed-htb|fq|fq_codel|mq|noqueue|pfifo_fast) ;; *) return 1 ;; esac
+    case "$kind" in managed-htb|fq|fq_codel|noqueue|pfifo_fast) ;; *) return 1 ;; esac
     [[ "$kind" == fq || "$kind" == fq_codel || "$kind" == pfifo_fast ]] && replay_args_string=$(root_qdisc_replay_args "$iface")
     printf 'KIND\t%s\nRATE\t%s\nARGS\t%s\n' "$kind" "$rate" "$replay_args_string" > "$file" || return 1
     tc qdisc show dev "$iface" >> "$file" 2>/dev/null || return 1
     tc class show dev "$iface" >> "$file" 2>/dev/null || return 1
-    action_qdisc_snapshot_validate "$file" || return 1
-    [[ "$kind" != mq ]] || mq_snapshot_queue_preflight "$iface" "$file"
+    action_qdisc_snapshot_validate "$file"
 }
 
 snapshot_field() { awk -F'\t' -v key="$2" '$1==key {print $2; exit}' "$1"; }
 
 action_qdisc_snapshot_validate() {
-    local file="$1" kind rate args extra root_count root_kind handle rows expected_count raw_args class_rows class_count raw_rate
+    local file="$1" kind rate args extra root_count root_kind handle raw_args raw_rate
     local -a snapshot_header=()
     [[ -f "$file" && ! -L "$file" ]] || return 1
     mapfile -t snapshot_header < <(head -n 3 "$file") || return 1
@@ -4088,15 +4185,7 @@ action_qdisc_snapshot_validate() {
         mq)
             [[ -z "$rate" && -z "$args" ]] || return 1
             (( root_count == 1 )) && [[ "$root_kind" == mq ]] || return 1
-            handle=$(root_qdisc_handle_from_stream < "$file")
-            qdisc_handle_valid "$handle" || return 1
-            rows=$(mq_child_replay_rows_from_stream < "$file") || return 1
-            expected_count=$(mq_child_candidate_count_from_stream < "$file") || return 1
-            mq_child_rows_validate "$rows" "$expected_count" || return 1
-            class_rows=$(mq_class_replay_rows_from_stream < "$file") || return 1
-            class_count=$(mq_class_candidate_count_from_stream < "$file") || return 1
-            [[ "$class_count" == "$expected_count" ]] || return 1
-            mq_class_rows_validate "$rows" "$class_rows" "$handle" "$expected_count" || return 1
+            mq_snapshot_view "$file" >/dev/null || return 1
             ;;
         noqueue)
             [[ -z "$rate" && -z "$args" ]] || return 1
@@ -4225,6 +4314,21 @@ verify_shaping() {
     fi
 }
 
+partial_htb_guard() {
+    local iface="$1" qdiscs classes
+    qdiscs=$(tc qdisc show dev "$iface" 2>/dev/null) || return 1
+    classes=$(tc class show dev "$iface" 2>/dev/null) || return 1
+    qdisc_filter_guard "$iface" "$qdiscs" "$classes" || return 1
+    awk '
+        $1=="qdisc" && $2=="htb" && $3=="1:" && $4=="root" && / default (0x)?10( |$)/ {roots++; next}
+        $1=="qdisc" && ($2=="clsact" || $2=="ingress") && $3=="ffff:" && $5=="ffff:fff1" {next}
+        $1=="qdisc" && $4=="parent" && $5=="1:10" && ($3=="0:" || ($2=="fq" && $3=="10:")) {leaves++; next}
+        $1=="class" && $2=="htb" && $3=="1:10" && $4=="root" {classes++; next}
+        NF {bad=1}
+        END {exit bad || roots!=1 || classes>1 || leaves>classes}
+    ' <<< "$qdiscs"$'\n'"$classes"
+}
+
 _apply_shaping_raw() {
     local iface="$1" rate="$2" mtu burst quantum cburst hierarchy_exists=0 kind
     is_uint "$rate" && (( rate > 0 && rate <= 1000000 )) || { die "非法整形速率: $rate"; return 1; }
@@ -4241,6 +4345,7 @@ _apply_shaping_raw() {
     fi
     if (( ! hierarchy_exists )); then
         tc qdisc replace dev "$iface" root handle 1: htb default 10 || return 1
+        TC_BUILDING_HTB="$iface"
     fi
     tc class replace dev "$iface" parent 1: classid 1:10 htb \
         rate "${rate}mbit" ceil "${rate}mbit" burst "$burst" cburst "$cburst" quantum "$quantum" || return 1
@@ -4249,10 +4354,11 @@ _apply_shaping_raw() {
     fi
     verify_shaping "$iface" "$rate" || return 1
     TC_SESSION_HTB_IFACE="$iface"
+    TC_BUILDING_HTB=""
 }
 
 apply_shaping() {
-    local iface="$1" rate="$2" snapshot rollback_rc=0
+    local iface="$1" rate="$2" snapshot rollback_rc=0 TC_BUILDING_HTB=""
     tc_dependencies || return 1; qdisc_guard "$iface" || return 1
     snapshot=$(mktemp) || return 1
     action_qdisc_snapshot "$iface" "$snapshot" || { rm -f -- "$snapshot"; return 1; }
@@ -4934,11 +5040,23 @@ nic_baseline_identity_validate() {
     }
 }
 
+nic_baseline_queue_preflight() {
+    local iface="$1" dir source
+    dir=$(nic_baseline_dir "$iface")
+    source=$(awk -F'\t' '$1=="SOURCE" {print $2}' "$dir/manifest") || return 1
+    case "$source" in
+        snapshot) mq_snapshot_queue_preflight "$iface" "$dir/qdisc.snapshot" ;;
+        global) mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" ;;
+        *) return 1 ;;
+    esac
+}
+
 nic_baseline_capture() {
     local iface="$1" dir temp source=snapshot mac
     dir=$(nic_baseline_dir "$iface")
     if [[ -e "$dir" || -L "$dir" ]]; then
-        nic_baseline_validate "$iface" && nic_interface_exists "$iface" && nic_baseline_identity_validate "$iface"
+        nic_baseline_validate "$iface" && nic_interface_exists "$iface" && nic_baseline_identity_validate "$iface" &&
+            nic_baseline_queue_preflight "$iface"
         return
     fi
     nic_require_manageable "$iface" || return 1
@@ -4967,7 +5085,16 @@ nic_baseline_capture() {
             remove_tree_within "$temp" "$STATE_DIR" || true
             return 1
         }
-    if [[ "$source" == snapshot ]]; then action_qdisc_snapshot "$iface" "$temp/qdisc.snapshot" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }; fi
+    if [[ "$source" == snapshot ]]; then
+        action_qdisc_snapshot "$iface" "$temp/qdisc.snapshot" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }
+    else
+        mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }
+    fi
+    if [[ "$mac" != "$(nic_current_mac "$iface")" ]]; then
+        remove_tree_within "$temp" "$STATE_DIR" || true
+        die "$iface 的网卡身份在基线采集期间发生变化"
+        return 1
+    fi
     chmod -R go-rwx "$temp" 2>/dev/null || true
     if [[ -e "$dir" || -L "$dir" ]] || ! mv -- "$temp" "$dir"; then
         remove_tree_within "$temp" "$STATE_DIR" || true
@@ -5007,26 +5134,17 @@ nic_restore_secondary_baselines() {
 }
 
 nic_restore_preflight() {
-    local state iface dir source interfaces
+    local state iface interfaces
     state=$(nic_policy_layout_state)
     case "$state" in absent) return 0 ;; managed) nic_policy_set_validate || return 1 ;; *) die "多网卡策略目录损坏，恢复尚未开始"; return 1 ;; esac
     interfaces=$(nic_policy_interface_list) || return 1
     while IFS= read -r iface; do
         [[ -n "$iface" ]] || continue
-        dir=$(nic_baseline_dir "$iface")
         nic_baseline_validate "$iface" || return 1
         nic_interface_exists "$iface" || { die "网卡基线绑定的接口已消失: $iface"; return 1; }
         nic_baseline_identity_validate "$iface" || return 1
-        tc qdisc show dev "$iface" >/dev/null 2>&1 && tc class show dev "$iface" >/dev/null 2>&1 || {
-            die "无法读取 $iface 的 qdisc/class，恢复尚未开始"
-            return 1
-        }
-        qdisc_filter_guard "$iface" || return 1
-        source=$(awk -F'\t' '$1=="SOURCE" {print $2}' "$dir/manifest")
-        if [[ "$source" == snapshot ]] && ! mq_snapshot_queue_preflight "$iface" "$dir/qdisc.snapshot"; then
-            die "$iface 的 MQ 基线与当前 TX queue 数不一致，恢复尚未开始"
-            return 1
-        fi
+        qdisc_guard "$iface" || return 1
+        nic_baseline_queue_preflight "$iface" || return 1
     done <<< "$interfaces"
 }
 
@@ -5397,6 +5515,7 @@ nic_unmanage() {
     nic_policy_exists "$iface" || { die "网卡没有受管策略: $iface"; return 1; }
     nic_policy_ownership_preflight "$iface" || return 1
     nic_baseline_validate "$iface" || { die "网卡原始 qdisc 基线无效，解除管理尚未开始: $iface"; return 1; }
+    nic_baseline_identity_validate "$iface" && nic_baseline_queue_preflight "$iface" || return 1
     run_action_transaction_multi "$iface" nic_unmanage_steps "$iface"
 }
 
@@ -9001,10 +9120,9 @@ tcp_restore_runtime_preflight() {
     }
     tc qdisc show dev "$iface" >/dev/null 2>&1 || { die "无法读取 $iface 的 qdisc；恢复尚未开始"; return 1; }
     tc class show dev "$iface" >/dev/null 2>&1 || { die "无法读取 $iface 的 class；恢复尚未开始"; return 1; }
-    qdisc_filter_guard "$iface" || return 1
-    if [[ -f "$BASELINE_DIR/qdisc.txt" ]] && ! mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt"; then
-        die "$iface 的 MQ 基线与当前 TX queue 数不一致，恢复尚未开始"
-        return 1
+    qdisc_guard "$iface" || return 1
+    if [[ -f "$BASELINE_DIR/qdisc.txt" ]]; then
+        mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" || return 1
     fi
     keys=$(tcp_baseline_sysctl_keys) || {
         die "无法完整枚举恢复目标 sysctl；恢复尚未开始"
@@ -13731,7 +13849,7 @@ doctor_peer_summary() {
 }
 
 doctor_report() {
-    local config_state=absent baseline_state=missing service_state=absent service_active=inactive iface interfaces iface_line
+    local config_state=absent baseline_state=missing service_state=absent service_active=inactive iface interfaces iface_line mq_view
     local cc available profile_state=absent persist_state latest_verify=none persist_version=absent persist_sync=OUT_OF_SYNC
     if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
         if load_config 2>/dev/null; then config_state=valid; else config_state=invalid; reset_config; fi
@@ -13770,6 +13888,13 @@ doctor_report() {
         validate_interface_name "$iface" && [[ "$iface" != auto ]] || continue
         iface_line="driver $(detect_driver "$iface") / MTU $(detect_mtu "$iface") / RX:TX $(detect_rx_queues "$iface"):$(detect_tx_queues "$iface") / qdisc $(root_qdisc_kind "$iface" 2>/dev/null || printf unreadable)"
         printf '  %-20s %s\n' "$iface" "$iface_line"
+        if [[ "$iface_line" == *" / qdisc mq" ]]; then
+            if mq_view=$(mq_live_view "$iface" 2>&1); then
+                printf '  %-20s %s\n' '' "$(mq_view_summary "$mq_view")"
+            else
+                printf '  %-20s %s\n' '' "${mq_view:-MQ unavailable}"
+            fi
+        fi
         printf '  %-20s offloads %s\n' '' "$(detect_offload_summary "$iface" 2>/dev/null || printf unavailable)"
     done <<< "$interfaces"
     latest_verify=$(history_latest_type verify 2>/dev/null || true)

@@ -316,7 +316,7 @@ tcp_baseline_unit_state_validate() {
 }
 
 tcp_baseline_qdisc_validate() {
-    local file="$1" root_count kind rows unsupported handle expected_count
+    local file="$1" root_count kind rows handle
     tcp_baseline_regular_file "$file" || { tcp_baseline_invalid "qdisc 快照缺失或类型非法"; return 1; }
     [[ -s "$file" ]] || { tcp_baseline_invalid "qdisc 快照为空"; return 1; }
     root_count=$(awk '$1=="qdisc" && $0~/ root([[:space:]]|$)/ {count++} END {print count+0}' "$file") || return 1
@@ -328,28 +328,20 @@ tcp_baseline_qdisc_validate() {
         fq|fq_codel|noqueue|pfifo_fast) ;;
         mq)
             rows=$(mq_child_replay_rows_from_stream < "$file") || { tcp_baseline_invalid "mq 子队列无法解析"; return 1; }
-            expected_count=$(mq_child_candidate_count_from_stream < "$file") || { tcp_baseline_invalid "mq 子队列无法计数"; return 1; }
-            mq_child_rows_validate "$rows" "$expected_count" || { tcp_baseline_invalid "mq 子队列集合不完整、重复或格式非法"; return 1; }
-            unsupported=$(awk -F'\t' '$2!="fq" && $2!="fq_codel" && $2!="pfifo_fast" && $2!="pfifo" && $2!="bfifo" && $2!="noqueue" {print $2; exit}' <<< "$rows")
-            [[ -z "$unsupported" ]] || { tcp_baseline_invalid "mq 含不可安全重放的子队列: $unsupported"; return 1; }
+            mq_child_rows_validate "$rows" || { tcp_baseline_invalid "mq 子队列集合不完整、重复或格式非法"; return 1; }
             ;;
         *) tcp_baseline_invalid "qdisc root 不可安全重放: ${kind:-missing}"; return 1 ;;
     esac
 }
 
 tcp_baseline_native_validate() {
-    local directory="$1" name route_file kind rows class_rows expected_count class_count handle
+    local directory="$1" name route_file kind
     tcp_baseline_sysctl_validate "$directory/sysctl.tsv" "$TCP_BASELINE_VALIDATED_SYSCTL_SCHEMA" || return 1
     tcp_baseline_qdisc_validate "$directory/qdisc.txt" || return 1
     tcp_baseline_regular_file "$directory/class.txt" || { tcp_baseline_invalid "class 快照缺失或类型非法"; return 1; }
     kind=$(awk '$1=="qdisc" && $0~/ root([[:space:]]|$)/ {print $2; exit}' "$directory/qdisc.txt")
-    handle=$(root_qdisc_handle_from_stream < "$directory/qdisc.txt")
     if [[ "$kind" == mq ]]; then
-        rows=$(mq_child_replay_rows_from_stream < "$directory/qdisc.txt") || return 1
-        expected_count=$(mq_child_candidate_count_from_stream < "$directory/qdisc.txt") || return 1
-        class_rows=$(mq_class_replay_rows_from_stream < "$directory/class.txt") || return 1
-        class_count=$(mq_class_candidate_count_from_stream < "$directory/class.txt") || return 1
-        [[ "$class_count" == "$expected_count" ]] && mq_class_rows_validate "$rows" "$class_rows" "$handle" "$expected_count" || {
+        mq_snapshot_view "$directory/qdisc.txt" "$directory/class.txt" >/dev/null || {
             tcp_baseline_invalid "mq class 快照与 qdisc 子队列不完整或不一致"
             return 1
         }
@@ -489,6 +481,18 @@ capture_runtime_sysctls() {
     return 0
 }
 
+capture_baseline_qdisc() {
+    local iface="$1" directory="$2" kind
+    kind=$(root_qdisc_kind "$iface") || return 1
+    if [[ "$kind" == mq ]]; then
+        mq_live_view "$iface" "$directory" native >/dev/null
+    else
+        tc qdisc show dev "$iface" > "$directory/qdisc.txt" 2>/dev/null &&
+            tc class show dev "$iface" > "$directory/class.txt" 2>/dev/null &&
+            [[ "$(root_qdisc_kind_from_stream < "$directory/qdisc.txt")" == "$kind" ]]
+    fi
+}
+
 capture_baseline() {
     local iface="$1" provenance="${2:-native}" temp_dir="" sysctl_keys_csv
     if [[ -e "$BASELINE_DIR" || -L "$BASELINE_DIR" ]]; then
@@ -521,8 +525,7 @@ capture_baseline() {
             "$TCP_BASELINE_SCHEMA" "$TCP_BASELINE_FORMAT" "$TCP_BASELINE_NATIVE_SCOPE" "$TCP_BASELINE_ROUTE_DUMPS" \
             "$(utc_now)" "$SCRIPT_VERSION" "$provenance" "$iface" "$TCP_SYSCTL_SCHEMA" "$sysctl_keys_csv" > "$temp_dir/manifest" ||
        ! capture_runtime_sysctls > "$temp_dir/sysctl.tsv" ||
-       ! tc qdisc show dev "$iface" > "$temp_dir/qdisc.txt" 2>/dev/null ||
-       ! tc class show dev "$iface" > "$temp_dir/class.txt" 2>/dev/null ||
+       ! capture_baseline_qdisc "$iface" "$temp_dir" ||
        ! ip -4 route show table all > "$temp_dir/routes-v4.txt" 2>/dev/null ||
        ! ip -6 route show table all > "$temp_dir/routes-v6.txt" 2>/dev/null ||
        ! ip -4 route show default > "$temp_dir/default-route-v4.txt" 2>/dev/null ||
@@ -536,7 +539,8 @@ capture_baseline() {
        ! capture_unit_state "$SERVICE_NAME" "$temp_dir/service.unit" ||
        ! capture_unit_state bbr-optimize-persist.service "$temp_dir/legacy-service.unit" ||
        ! chmod -R go-rwx "$temp_dir" ||
-       ! tcp_baseline_validate "$temp_dir"; then
+       ! tcp_baseline_validate "$temp_dir" ||
+       ! mq_snapshot_queue_preflight "$iface" "$temp_dir/qdisc.txt"; then
         remove_tree_within "$temp_dir" "$STATE_DIR" || true
         die "TCP 基线捕获不完整或当前 qdisc 不可安全重放；没有发布基线"
         return 1

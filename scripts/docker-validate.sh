@@ -31,7 +31,7 @@ for image in "${IMAGES[@]}"; do
             set -Eeuo pipefail
             apt-get update -qq
             apt-get install -y -qq \
-                bash ca-certificates coreutils curl findutils gawk grep iperf3 \
+                bash ca-certificates coreutils curl ethtool findutils gawk grep iperf3 \
                 iproute2 iputils-ping jq kmod openssl procps shellcheck util-linux >/dev/null
             mkdir -p /work
             cp -a /src/. /work/

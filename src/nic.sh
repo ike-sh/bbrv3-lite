@@ -490,11 +490,23 @@ nic_baseline_identity_validate() {
     }
 }
 
+nic_baseline_queue_preflight() {
+    local iface="$1" dir source
+    dir=$(nic_baseline_dir "$iface")
+    source=$(awk -F'\t' '$1=="SOURCE" {print $2}' "$dir/manifest") || return 1
+    case "$source" in
+        snapshot) mq_snapshot_queue_preflight "$iface" "$dir/qdisc.snapshot" ;;
+        global) mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" ;;
+        *) return 1 ;;
+    esac
+}
+
 nic_baseline_capture() {
     local iface="$1" dir temp source=snapshot mac
     dir=$(nic_baseline_dir "$iface")
     if [[ -e "$dir" || -L "$dir" ]]; then
-        nic_baseline_validate "$iface" && nic_interface_exists "$iface" && nic_baseline_identity_validate "$iface"
+        nic_baseline_validate "$iface" && nic_interface_exists "$iface" && nic_baseline_identity_validate "$iface" &&
+            nic_baseline_queue_preflight "$iface"
         return
     fi
     nic_require_manageable "$iface" || return 1
@@ -523,7 +535,16 @@ nic_baseline_capture() {
             remove_tree_within "$temp" "$STATE_DIR" || true
             return 1
         }
-    if [[ "$source" == snapshot ]]; then action_qdisc_snapshot "$iface" "$temp/qdisc.snapshot" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }; fi
+    if [[ "$source" == snapshot ]]; then
+        action_qdisc_snapshot "$iface" "$temp/qdisc.snapshot" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }
+    else
+        mq_snapshot_queue_preflight "$iface" "$BASELINE_DIR/qdisc.txt" || { remove_tree_within "$temp" "$STATE_DIR"; return 1; }
+    fi
+    if [[ "$mac" != "$(nic_current_mac "$iface")" ]]; then
+        remove_tree_within "$temp" "$STATE_DIR" || true
+        die "$iface 的网卡身份在基线采集期间发生变化"
+        return 1
+    fi
     chmod -R go-rwx "$temp" 2>/dev/null || true
     if [[ -e "$dir" || -L "$dir" ]] || ! mv -- "$temp" "$dir"; then
         remove_tree_within "$temp" "$STATE_DIR" || true
@@ -563,26 +584,17 @@ nic_restore_secondary_baselines() {
 }
 
 nic_restore_preflight() {
-    local state iface dir source interfaces
+    local state iface interfaces
     state=$(nic_policy_layout_state)
     case "$state" in absent) return 0 ;; managed) nic_policy_set_validate || return 1 ;; *) die "多网卡策略目录损坏，恢复尚未开始"; return 1 ;; esac
     interfaces=$(nic_policy_interface_list) || return 1
     while IFS= read -r iface; do
         [[ -n "$iface" ]] || continue
-        dir=$(nic_baseline_dir "$iface")
         nic_baseline_validate "$iface" || return 1
         nic_interface_exists "$iface" || { die "网卡基线绑定的接口已消失: $iface"; return 1; }
         nic_baseline_identity_validate "$iface" || return 1
-        tc qdisc show dev "$iface" >/dev/null 2>&1 && tc class show dev "$iface" >/dev/null 2>&1 || {
-            die "无法读取 $iface 的 qdisc/class，恢复尚未开始"
-            return 1
-        }
-        qdisc_filter_guard "$iface" || return 1
-        source=$(awk -F'\t' '$1=="SOURCE" {print $2}' "$dir/manifest")
-        if [[ "$source" == snapshot ]] && ! mq_snapshot_queue_preflight "$iface" "$dir/qdisc.snapshot"; then
-            die "$iface 的 MQ 基线与当前 TX queue 数不一致，恢复尚未开始"
-            return 1
-        fi
+        qdisc_guard "$iface" || return 1
+        nic_baseline_queue_preflight "$iface" || return 1
     done <<< "$interfaces"
 }
 
@@ -953,6 +965,7 @@ nic_unmanage() {
     nic_policy_exists "$iface" || { die "网卡没有受管策略: $iface"; return 1; }
     nic_policy_ownership_preflight "$iface" || return 1
     nic_baseline_validate "$iface" || { die "网卡原始 qdisc 基线无效，解除管理尚未开始: $iface"; return 1; }
+    nic_baseline_identity_validate "$iface" && nic_baseline_queue_preflight "$iface" || return 1
     run_action_transaction_multi "$iface" nic_unmanage_steps "$iface"
 }
 

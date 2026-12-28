@@ -11,7 +11,7 @@
 | 35 | `path.sh` | endpoint/route 双路径指纹、网关/路由表/MTU 身份、RTT/抖动/丢包/PMTU 画像、路径置信度与调优门槛 |
 | 40 | `state.sh` | 状态 schema、不可覆盖基线、路由诊断/sysctl/持久化生命周期快照 |
 | 50 | `sysctl.sh` | balanced/adaptive profile、硬件感知 BDP/缓冲/队列预算、标准/第三方 BBR 兼容性保护、业务 RTT 模型、完整运行时验证、init windows |
-| 60 | `tc.sh` | 能力预检、qdisc guard、HTB/FQ 原语、按内核 HZ/MTU 计算 bucket、临时试跑与兼容 TC 入口 |
+| 60 | `tc.sh` | 能力预检、qdisc guard、MQ 活动索引和分配容量校验、快照与精确回放、HTB/FQ 原语、按内核 HZ/MTU 计算 bucket、临时试跑与兼容 TC 入口 |
 | 65 | `nic.sh` | 严格逐网卡策略、接口/MAC 身份、全局 TCP 模型聚合、独立 qdisc 基线、全接口运行时 apply/verify/rollback 与管理生命周期 |
 | 70 | `measure.sh` | peer IP/source 冻结、样本前后路由核验、iperf3 JSON、公共候选池、负载 RTT/污染检测、自适应采样、probe/sweep/verify/compare、置信度与历史 |
 | 80 | `systemd.sh` | v6 迁移、统一服务、持久化一致性、apply/restore/uninstall |
@@ -21,6 +21,7 @@
 | 110 | `ipv6.sh` | IPv6 底层执行器：仅限无可路由 IPv6 拓扑的逐接口禁用、快照 schema、远程访问保护、disable-flag 恢复与漂移回滚 |
 | 115 | `ipv6-policy.sh` | IPv6 策略引擎：`native/disabled-temporary/disabled-persistent` 规划、拓扑分类、旧策略隔离、接口集合检查和独立验证 |
 | 120 | `update.sh` | GitHub Release + SHA256、双副本原子自更新与回滚 |
+| 125 | `diagnostics.sh` | 只读 doctor、MQ 拓扑摘要、诊断导出及测量历史 |
 | 130 | `cli.sh` | 子命令、帮助、交互菜单和 main |
 
 ## 依赖方向
@@ -91,7 +92,7 @@ DNS 和 IPv6 使用各自的状态子目录和策略引擎，不由 TCP `auto/in
 27. BBRv3 在内核运行时仍注册为 `bbr`；不得把 `modinfo` 的供应商模块版本误报为 BBR 代际证明。
 28. XanMod Main 请求不得回退到 LTS 包；x86-64-v2/v3 包选择必须覆盖 psABI 要求的 SSE3、F16C 与 LZCNT 等特性。
 29. 显式测速 `--cap` 是硬上限，所有整形样本都不得超过；测量开始后的参数计算失败也必须恢复 qdisc。
-30. 覆盖多队列 `mq` 前必须确认全部硬件队列叶子可重放，并在事务/基线恢复时逐队列重建；未知自定义叶子必须拒绝覆盖。
+30. 覆盖 `mq` 前必须证明活动 TX 索引与可见叶子一一对应，完整校验所有 Class，额外 Class 需要独立容量证据且不得有显式 leaf。恢复由内核重建默认队列，重放活动自定义叶子，核验全量集合、参数和全局默认值。
 31. root qdisc 识别必须兼容 `tc` 把 `root` 输出在行尾的格式，不能把未识别结果当成空/安全 qdisc。
 32. `auto` 和正式 measure 在首次修改前必须证明 peer 的全部可路由 A/AAAA 使用同一实际接口；ECMP、跨地址族分流、目标出口与 TC 接口不一致或无法核验 FIB 时必须停止。正式样本只能连接冻结的 IP literal，并在样本前后复核路径。
 33. `auto` 是接口发现输入，不是已测整形速率的长期身份。持久策略必须固化实际接口和 MAC；旧 `TC_ENABLED=1 + TC_INTERFACE=auto` 不得按当前默认路由猜测归属。
@@ -120,7 +121,16 @@ DNS 和 IPv6 使用各自的状态子目录和策略引擎，不由 TCP `auto/in
 56. 单路径 nexthop object 必须解析 leaf 并与 route 的接口、gateway 和地址族交叉核对；group、blackhole、异常/缺失 object 与 inline ECMP 必须 fail closed。
 57. baseline 质量失败不得编码为可信 `NO_KNEE`；只有 clean NO_KNEE 且无 HTB 时，最终 endpoint unavailable 才能使用严格本地 runtime、冻结路径和连通性降级复验。
 
+## MQ 快照边界
+
+`tc.sh` 用 `mq_class_rows_validate` 统一生成规范化视图，`mq_live_view` 负责实时采集、前后身份和 filter 审计，`mq_snapshot_view` 仅解析磁盘数据。`mq_snapshot_queue_preflight` 在写入前重新验证当前接口。原始 Class 与 qdisc 行始终保留。只有已经验证的连续索引集合可用数量表示。
+
+原生 TCP 基线增加独立 `mq-topology.tsv`，逐网卡和事务快照在三行头后保存同格式的一行。五个 TAB 分隔字段依次为 `MQ_TOPOLOGY`、接口名、MAC、活动 TX 数和分配容量（或 `unknown`）。缺少独立容量证据时，Class 与活动叶子必须等量且完整。状态、TCP 和 NIC schema 及原有 manifest 不变，旧快照只读兼容。详见[修复报告](v8.0.10-hyperv-mq-compatibility-report.md)。
+
 ## 测试
+
+- `tests/test_v810_mq_compat.sh` 使用临时 sysfs、tc/ip/sysctl/systemd 模拟和写入记录，覆盖合法与异常映射、首装与刷新、失败注入、信号清理、恢复和卸载。
+- `tests/integration_mq_compat.sh` 在隔离网络中用 ethtool 调整测试 veth 活动通道，并用多队列 TAP 验证内核隐式 MQ root。ethtool 是此集成测试的依赖。
 
 - `tests/test_core.sh`：配置注入、v6 迁移、micro/standard/high/extreme 硬件模型与 profile 计算、BBR 变体冲突、XanMod CPU/轨道选择、CLI 边界、TCP/TC/DNS/IPv6 事务、测速硬上限/失败恢复、测量污染/稳定性/A-B/置信度、基线/持久化/自更新生命周期。
 - `tests/test_dns_v721.sh`：解析器所有权、split-DNS、systemd-resolved 生命周期、严格 DoT 验证和失败回滚。

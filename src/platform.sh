@@ -469,7 +469,7 @@ detect_tx_queues() {
 }
 detect_driver() {
     local path
-    path=$(readlink -f "/sys/class/net/$1/device/driver" 2>/dev/null || true)
+    path=$(readlink -f "${BBRV3_SYS_CLASS_NET_ROOT:-/sys/class/net}/$1/device/driver" 2>/dev/null || true)
     [[ -n "$path" ]] && basename "$path" || printf 'virtual\n'
 }
 detect_offload_summary() {

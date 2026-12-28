@@ -791,7 +791,7 @@ doctor_peer_summary() {
 }
 
 doctor_report() {
-    local config_state=absent baseline_state=missing service_state=absent service_active=inactive iface interfaces iface_line
+    local config_state=absent baseline_state=missing service_state=absent service_active=inactive iface interfaces iface_line mq_view
     local cc available profile_state=absent persist_state latest_verify=none persist_version=absent persist_sync=OUT_OF_SYNC
     if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
         if load_config 2>/dev/null; then config_state=valid; else config_state=invalid; reset_config; fi
@@ -830,6 +830,13 @@ doctor_report() {
         validate_interface_name "$iface" && [[ "$iface" != auto ]] || continue
         iface_line="driver $(detect_driver "$iface") / MTU $(detect_mtu "$iface") / RX:TX $(detect_rx_queues "$iface"):$(detect_tx_queues "$iface") / qdisc $(root_qdisc_kind "$iface" 2>/dev/null || printf unreadable)"
         printf '  %-20s %s\n' "$iface" "$iface_line"
+        if [[ "$iface_line" == *" / qdisc mq" ]]; then
+            if mq_view=$(mq_live_view "$iface" 2>&1); then
+                printf '  %-20s %s\n' '' "$(mq_view_summary "$mq_view")"
+            else
+                printf '  %-20s %s\n' '' "${mq_view:-MQ unavailable}"
+            fi
+        fi
         printf '  %-20s offloads %s\n' '' "$(detect_offload_summary "$iface" 2>/dev/null || printf unavailable)"
     done <<< "$interfaces"
     latest_verify=$(history_latest_type verify 2>/dev/null || true)
